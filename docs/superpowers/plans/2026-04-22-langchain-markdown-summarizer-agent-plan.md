@@ -205,12 +205,19 @@ def get_target_path(source_dir: str, target_dir: str, source_file: str) -> str:
         source_file: Full path to source file
 
     Returns:
-        Target file path with _summaries suffix
+        Target file path with _summaries suffix on parent directory.
+        Example: SOURCE_DIR/subdir/note.md -> TARGET_DIR/subdir_summaries/note.md
     """
     rel_path = os.path.relpath(source_file, source_dir)
-    base, ext = os.path.splitext(rel_path)
-    target_base = base + "_summary"
-    return os.path.join(target_dir, target_base + ext)
+    parent_dir = os.path.dirname(rel_path)
+    filename = os.path.basename(rel_path)
+
+    if parent_dir:
+        target_parent = parent_dir + "_summaries"
+    else:
+        target_parent = "_summaries"
+
+    return os.path.join(target_dir, target_parent, filename)
 ```
 
 - [ ] **Step 2: Commit**
@@ -318,11 +325,48 @@ def get_target_file_path(source_file: str) -> str:
     return target
 
 
+@tool
+def summarize_markdown(content: str, filename: str) -> str:
+    """Summarize Markdown content using LLM.
+
+    Args:
+        content: The full content of the Markdown file
+        filename: The original filename for reference
+
+    Returns:
+        Summarized content in Markdown format with key points
+    """
+    from langchain_openai import ChatOpenAI
+
+    config = load_summarizer_config()
+    llm = ChatOpenAI(
+        api_key=config.llm_api_key,
+        model=config.llm_model,
+        base_url=config.llm_base_url,
+        temperature=config.llm_temperature,
+    )
+
+    prompt = SUMMARY_PROMPT.format(
+        filename=filename,
+        content=content[:8000]  # Truncate if too long
+    )
+
+    for attempt in range(config.max_retries):
+        try:
+            response = llm.invoke([{"role": "user", "content": prompt}])
+            return response.content if hasattr(response, "content") else str(response)
+        except Exception as exc:
+            if attempt == config.max_retries - 1:
+                return f"Error: Summarization failed after {config.max_retries} attempts: {exc}"
+            continue
+
+
 def get_summarizer_tools() -> list:
     """Return all summarizer tools."""
     return [
         scan_markdown_files,
         read_markdown_file,
+        summarize_markdown,
         write_summary,
         get_target_file_path,
     ]
@@ -332,10 +376,11 @@ def get_summarizer_tools() -> list:
 
 ```bash
 git add agent_demo/summarizer/tools.py
-git commit -m "feat: add 4 LangChain tools for markdown summarizer
+git commit -m "feat: add 5 LangChain tools for markdown summarizer
 
 - scan_markdown_files: Find all .md files in directory
 - read_markdown_file: Read file content
+- summarize_markdown: LLM-based summarization with retry
 - write_summary: Write summary to target
 - get_target_file_path: Compute target path from source
 
@@ -456,48 +501,47 @@ def run_summarization(source_dir: str | None = None, target_dir: str | None = No
             })
             continue
 
-        # Generate summary using LLM directly
-        from langchain_openai import ChatOpenAI
-        llm = ChatOpenAI(
-            api_key=config.llm_api_key,
-            model=config.llm_model,
-            base_url=config.llm_base_url,
-            temperature=config.llm_temperature,
-        )
-
         filename = os.path.basename(file_path)
-        summary_prompt = SUMMARY_PROMPT.format(
-            filename=filename,
-            content=content[:8000]  # Truncate if too long
-        )
 
-        try:
-            summary_response = llm.invoke([{"role": "user", "content": summary_prompt}])
-            summary = summary_response.content if hasattr(summary_response, "content") else str(summary_response)
+        # Generate summary using the agent's summarize_markdown tool
+        summarize_result = agent.invoke({
+            "messages": [{
+                "role": "user",
+                "content": f'Summarize this Markdown content:\n\nFilename: {filename}\n\nContent:\n{content[:8000]}\n\nUse summarize_markdown tool.'
+            }]
+        })
 
-            # Write summary
-            target_path = get_target_path(source_dir, target_dir, file_path)
-            write_result = agent.invoke({
-                "messages": [{
-                    "role": "user",
-                    "content": f'Write this summary to: {target_path}\n\nContent:\n{summary}\n\nUse write_summary tool.'
-                }]
-            })
+        summary = ""
+        for msg in summarize_result.get("messages", []):
+            c = getattr(msg, "content", "")
+            if c and not c.startswith("Error") and len(c) > 50:
+                summary = c
+                break
 
-            mappings.append({
-                "source_path": file_path,
-                "target_path": target_path,
-                "status": "success"
-            })
-            print(f"  -> {target_path}")
-
-        except Exception as exc:
+        if not summary or summary.startswith("Error"):
             mappings.append({
                 "source_path": file_path,
                 "target_path": "",
-                "status": f"error: {exc}"
+                "status": summary if summary else "summarize_error"
             })
-            print(f"  -> Error: {exc}")
+            print(f"  -> Error: {summary or 'summarize_error'}")
+            continue
+
+        # Write summary
+        target_path = get_target_path(source_dir, target_dir, file_path)
+        write_result = agent.invoke({
+            "messages": [{
+                "role": "user",
+                "content": f'Write this summary to: {target_path}\n\nContent:\n{summary}\n\nUse write_summary tool.'
+            }]
+        })
+
+        mappings.append({
+            "source_path": file_path,
+            "target_path": target_path,
+            "status": "success"
+        })
+        print(f"  -> {target_path}")
 
     # Generate index
     index_path = os.path.join(target_dir, "index.md")
@@ -611,7 +655,8 @@ class TestWriteSummary:
 
 class TestGetTargetFilePath:
     @patch("agent_demo.summarizer.tools.load_summarizer_config")
-    def test_computes_target_path(self, mock_config, tmp_path):
+    def test_computes_target_path_with_subdir(self, mock_config, tmp_path):
+        """Test that subdirectory gets _summaries suffix, not file."""
         mock_config.return_value.source_dir = str(tmp_path / "source")
         mock_config.return_value.target_dir = str(tmp_path / "target")
 
@@ -621,9 +666,26 @@ class TestGetTargetFilePath:
 
         result = get_target_file_path.invoke({"source_file": str(source)})
 
+        # Should be: target/docs_summaries/note.md (directory suffix)
         assert "target" in result
-        assert "docs_summaries" in result
-        assert result.endswith(".md")
+        assert "docs_summaries" in result  # directory gets suffix, not file
+        assert result.endswith("note.md")
+
+    @patch("agent_demo.summarizer.tools.load_summarizer_config")
+    def test_computes_target_path_root_file(self, mock_config, tmp_path):
+        """Test root-level file gets _summaries directory."""
+        mock_config.return_value.source_dir = str(tmp_path / "source")
+        mock_config.return_value.target_dir = str(tmp_path / "target")
+
+        source = tmp_path / "source" / "readme.md"
+        source.write_text("# Readme")
+
+        result = get_target_file_path.invoke({"source_file": str(source)})
+
+        # Should be: target/_summaries/readme.md
+        assert "target" in result
+        assert "_summaries" in result
+        assert result.endswith("readme.md")
 
 
 class TestGetTools:
@@ -633,6 +695,7 @@ class TestGetTools:
 
         assert "scan_markdown_files" in tool_names
         assert "read_markdown_file" in tool_names
+        assert "summarize_markdown" in tool_names
         assert "write_summary" in tool_names
         assert "get_target_file_path" in tool_names
 ```
